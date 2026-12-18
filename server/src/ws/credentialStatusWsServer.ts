@@ -23,6 +23,7 @@ import {
 } from "../credentials/credentialStore.js";
 import { metrics as opsMetrics } from "../http/metricsRegistry.js";
 import { extractWsToken, selectAuthSubprotocol } from "./wsAuthToken.js";
+import { resolveMaxPayloadBytes } from "./wsPayloadLimit.js";
 
 export interface CredentialStatusWsOptions {
   httpServer: HttpServer;
@@ -43,6 +44,8 @@ export interface CredentialStatusWsOptions {
    * recommended path) is unaffected.
    */
   queryTokenSunsetDate?: Date;
+  /** Largest inbound frame accepted, measured after decompression. Default 64 KiB (issue #2293). */
+  maxPayloadBytes?: number;
 }
 
 type StatusFields = {
@@ -197,7 +200,13 @@ function currentState(credentialId: string): StatusFields | null {
 export function attachCredentialStatusWsServer(opts: CredentialStatusWsOptions): WebSocketServer {
   const path = opts.path ?? "/ws/credentials/status";
   const maxSubs = opts.maxSubscriptionsPerConnection ?? 500;
-  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: true, handleProtocols: selectAuthSubprotocol });
+  const wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: true,
+    // Explicit inbound limit: with compression on, ws checks this against the inflated size.
+    maxPayload: resolveMaxPayloadBytes(opts.maxPayloadBytes),
+    handleProtocols: selectAuthSubprotocol,
+  });
   const pool = new CredentialStatusConnectionPool(
     opts.maxConnections ?? 1000,
     opts.maxConnectionsPerClient ?? 5
@@ -269,7 +278,7 @@ export function attachCredentialStatusWsServer(opts: CredentialStatusWsOptions):
       return;
     }
     const token = resolution.token ?? "";
-    const result = verifyToken(opts.authSecret, token);
+    const result = await verifyToken(opts.authSecret, token, opts.revocationStore);
     if (!result.valid) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
